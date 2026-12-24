@@ -14,12 +14,13 @@ import {
 import { BallStudioSheet } from './components/BallStudioSheet';
 import { BgStudioSheet } from './components/BgStudioSheet';
 import { BoostersSheet } from './components/BoostersSheet';
+import { LevelPickerSheet } from './components/LevelPickerSheet';
 import { LEVEL_PALETTES, type GameSnapshot } from './game/constants';
 import { HelixEngine } from './game/HelixEngine';
 import { SoundEngine } from './game/sound';
 import { HUB_ITEMS, hubBridge } from './services/hubBridge';
 
-type ActiveSheet = 'none' | 'balls' | 'bgs' | 'boosters';
+type ActiveSheet = 'none' | 'balls' | 'bgs' | 'boosters' | 'levels';
 
 interface ToastItem {
   id: number;
@@ -30,6 +31,7 @@ interface ToastItem {
 const INITIAL_SNAPSHOT: GameSnapshot = {
   phase: 'start',
   level: 1,
+  maxUnlockedLevel: 1,
   score: 0,
   bestScore: 0,
   isNewRecord: false,
@@ -109,6 +111,9 @@ export default function App() {
         onMatchFinish({ score, result, durationSec }) {
           hubBridge.finishMatch(score, result, durationSec);
         },
+        onStateChange(nextState, options) {
+          hubBridge.saveGameState(nextState, options);
+        },
         onError(code, message) {
           setErrorState({ code, message });
           hubBridge.reportError(code, message);
@@ -121,7 +126,13 @@ export default function App() {
     const stopBridge = hubBridge.start({
       onInit(payload) {
         setIsConnectedToHub(Boolean(payload.sessionToken));
-        engine.setSoundEnabled(payload.soundEnabled);
+        engine.setSoundEnabled(payload.soundEnabled, false);
+        if (payload.gameState !== null && payload.gameState !== undefined) {
+          const applied = engine.applyCloudState(payload.gameState);
+          if (applied) {
+            hubBridge.markSyncedStateJson(applied);
+          }
+        }
         engine.setHubEquippedSkins(payload.user.equippedSkins);
       },
       onPause() {
@@ -160,6 +171,16 @@ export default function App() {
         const suffix = rewardParts.length > 0 ? ` · ${rewardParts.join(' ')}` : '';
         pushToast('gold', `${title}${suffix}`);
       },
+      onGameStateSaved() {
+        // Облачное сохранение подтверждено хабом — не шумим тостом на каждое действие
+      },
+      onGameStateError(payload) {
+        const msg =
+          payload.message?.trim() ||
+          payload.reason?.trim() ||
+          'Не удалось сохранить прогресс в хабе';
+        pushToast('error', msg);
+      },
     });
 
     const handleGlobalError = (event: ErrorEvent) => {
@@ -169,6 +190,7 @@ export default function App() {
 
     return () => {
       window.removeEventListener('error', handleGlobalError);
+      hubBridge.flushPendingGameState();
       stopBridge();
       toastTimersRef.current.forEach((timer) => window.clearTimeout(timer));
       toastTimersRef.current = [];
@@ -188,7 +210,7 @@ export default function App() {
       engine.setStudioMode('bgs');
     } else {
       engine.setStudioMode('none');
-      engine.setModalOpen(activeSheet === 'boosters');
+      engine.setModalOpen(activeSheet === 'boosters' || activeSheet === 'levels');
     }
   }, [activeSheet]);
 
@@ -235,6 +257,12 @@ export default function App() {
     engineRef.current?.goNextLevel();
   }, []);
 
+  const handleSelectLevel = useCallback((levelNum: number) => {
+    soundRef.current?.unlock();
+    setActiveSheet('none');
+    engineRef.current?.selectLevel(levelNum);
+  }, []);
+
   const handleRequestPurchase = useCallback(
     (itemId: string, context: string) => {
       soundRef.current?.unlock();
@@ -273,10 +301,16 @@ export default function App() {
       <div className="pointer-events-none relative z-10 flex h-full w-full flex-col justify-between">
         {/* Верхняя панель */}
         <header className="safe-top flex shrink-0 items-center justify-between gap-2.5 px-3.5">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <span className="font-display flex h-8 min-w-8 shrink-0 items-center justify-center rounded-xl bg-[#00D2FF] px-2 text-sm font-extrabold tabular-nums text-[#0B0E14]">
+          <div className="pointer-events-auto flex min-w-0 flex-1 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleToggleSheet('levels')}
+              aria-label={`Выбор уровня. Текущий: ${snapshot.level}, открыто: ${snapshot.maxUnlockedLevel}`}
+              aria-pressed={activeSheet === 'levels'}
+              className="font-display flex h-9 min-w-9 shrink-0 items-center justify-center rounded-xl bg-[#00D2FF] px-2 text-sm font-extrabold tabular-nums text-[#0B0E14] transition active:scale-95 hover:bg-[#3adfff]"
+            >
               {snapshot.level}
-            </span>
+            </button>
             <div className="h-2.5 min-w-[60px] max-w-[140px] flex-1 overflow-hidden rounded-full bg-white/14">
               <div
                 className="h-full rounded-full bg-[#00D2FF] transition-[width] duration-150 ease-out"
@@ -572,10 +606,10 @@ export default function App() {
         <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-[#0B0E14]/65 px-5">
           <div className="flex w-full max-w-[330px] flex-col items-center rounded-[28px] border border-[#F5B942]/30 bg-[#0B0E14]/96 p-6 text-center shadow-[0_24px_60px_rgba(0,0,0,0.7)]">
             <h2 className="font-display text-2xl font-extrabold text-[#F5B942]">
-              Уровень пройден!
+              Уровень {snapshot.level} пройден!
             </h2>
             <p className="mt-1 text-xs font-semibold tabular-nums text-slate-400">
-              Разрушений {snapshot.smashBonusCount} · Сфер {snapshot.bonusSpheresCollected}
+              Открыт уровень {snapshot.level + 1} · Разрушений {snapshot.smashBonusCount} · Сфер {snapshot.bonusSpheresCollected}
             </p>
 
             <div className="mt-5 flex w-full flex-col items-center rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-4">
@@ -650,6 +684,15 @@ export default function App() {
           activeBoosters={activeBoosters}
           isConnectedToHub={isConnectedToHub}
           onRequestPurchase={handleRequestPurchase}
+          onClose={() => setActiveSheet('none')}
+        />
+      )}
+
+      {activeSheet === 'levels' && (
+        <LevelPickerSheet
+          currentLevel={snapshot.level}
+          maxUnlockedLevel={snapshot.maxUnlockedLevel}
+          onSelectLevel={handleSelectLevel}
           onClose={() => setActiveSheet('none')}
         />
       )}

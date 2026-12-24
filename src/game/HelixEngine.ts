@@ -28,12 +28,19 @@ import {
   type GameSnapshot,
   type SectorType,
 } from './constants';
+import {
+  normalizeGameCloudState,
+  readLocalGameState,
+  writeLocalGameState,
+  type GameCloudState,
+} from './gameState';
 import { SoundEngine } from './sound';
 
 export interface HelixEngineCallbacks {
   onSnapshot: (snap: GameSnapshot) => void;
   onMatchStart: () => void;
   onMatchFinish: (result: { score: number; result: 'win' | 'loss' | 'abort'; durationSec: number }) => void;
+  onStateChange: (state: GameCloudState, options?: { immediate?: boolean }) => void;
   onError: (code: string, message: string) => void;
 }
 
@@ -160,14 +167,19 @@ export class HelixEngine {
   // Состояние игры
   private phase: GamePhase = 'start';
   private level = 1;
+  private maxUnlockedLevel = 1;
+  private savedCurrentLevel = 1;
   private score = 0;
+  private levelScore = 0;
   private bestScore = 0;
   private isNewRecord = false;
   private scoreBumpKey = 0;
 
   private ballSkinId = 'classic';
   private ballColorPref = 'auto';
-  private bgThemeId = 'cosmos';
+  private bgThemeId = 'auto';
+  private unlockedThemes: string[] = BG_THEMES.map((b) => b.id);
+  private hasExplicitBallSkin = false;
   private previewSkinId: string | null = null;
   private previewBgId: string | null = null;
   private studioMode: 'none' | 'balls' | 'bgs' = 'none';
@@ -218,19 +230,18 @@ export class HelixEngine {
     this.sound = sound;
     this.isSoftwareGl = detectSoftwareWebGL();
 
-    this.level = Math.max(1, parseInt(this.safeGetPref(PREF_KEYS.LEVEL) || '1', 10) || 1);
-    this.bestScore = Math.max(0, parseInt(this.safeGetPref(PREF_KEYS.BEST_LOCAL) || '0', 10) || 0);
-    const savedSkin = this.safeGetPref(PREF_KEYS.BALL_SKIN);
-    if (savedSkin && BALL_SKINS.some((s) => s.id === savedSkin)) {
-      this.ballSkinId = savedSkin;
-    }
-    const savedColor = this.safeGetPref(PREF_KEYS.BALL_COLOR);
-    if (savedColor) {
-      this.ballColorPref = savedColor;
-    }
-    const savedBg = this.safeGetPref(PREF_KEYS.BG_THEME);
-    if (savedBg && (savedBg === 'auto' || BG_THEMES.some((b) => b.id === savedBg))) {
-      this.bgThemeId = savedBg;
+    const localState = readLocalGameState();
+    this.level = localState.currentLevel;
+    this.savedCurrentLevel = localState.currentLevel;
+    this.maxUnlockedLevel = localState.maxUnlockedLevel;
+    this.bestScore = localState.settings.bestScore;
+    this.ballSkinId = localState.settings.ballSkinId;
+    this.ballColorPref = localState.settings.ballColorPref;
+    this.bgThemeId = localState.selectedTheme;
+    this.unlockedThemes = [...localState.unlockedThemes];
+    this.hasExplicitBallSkin = Boolean(this.safeGetPref(PREF_KEYS.BALL_SKIN));
+    if (typeof localState.settings.soundEnabled === 'boolean') {
+      this.sound.setEnabled(localState.settings.soundEnabled);
     }
 
     this.skyCanvas = document.createElement('canvas');
@@ -635,47 +646,126 @@ export class HelixEngine {
     this.emitSnapshot(true);
   }
 
+  public getCloudState(): GameCloudState {
+    return {
+      currentLevel: this.savedCurrentLevel,
+      maxUnlockedLevel: this.maxUnlockedLevel,
+      selectedTheme: this.bgThemeId,
+      unlockedThemes: [...this.unlockedThemes],
+      settings: {
+        soundEnabled: this.sound.isEnabled,
+        ballSkinId: this.ballSkinId,
+        ballColorPref: this.ballColorPref,
+        bestScore: this.bestScore,
+      },
+    };
+  }
+
+  private persistState(immediate = false): void {
+    const state = this.getCloudState();
+    writeLocalGameState(state);
+    this.callbacks.onStateChange(state, { immediate });
+  }
+
+  public applyCloudState(rawState: unknown): GameCloudState | null {
+    const currentBase = this.getCloudState();
+    const normalized = normalizeGameCloudState(rawState, currentBase);
+    if (!normalized) return null;
+
+    const prevLevel = this.level;
+    this.maxUnlockedLevel = Math.max(this.maxUnlockedLevel, normalized.maxUnlockedLevel);
+    this.savedCurrentLevel = Math.min(this.maxUnlockedLevel, Math.max(1, normalized.currentLevel));
+    this.bgThemeId = normalized.selectedTheme;
+    this.unlockedThemes = [...normalized.unlockedThemes];
+    this.ballSkinId = normalized.settings.ballSkinId;
+    this.ballColorPref = normalized.settings.ballColorPref;
+    this.bestScore = Math.max(this.bestScore, normalized.settings.bestScore);
+    this.sound.setEnabled(normalized.settings.soundEnabled);
+    this.hasExplicitBallSkin = true;
+
+    const merged = this.getCloudState();
+    writeLocalGameState(merged);
+
+    if (this.phase === 'start' && this.savedCurrentLevel !== prevLevel) {
+      this.level = this.savedCurrentLevel;
+      this.buildLevel(this.level, true);
+    } else {
+      this.applyBallAppearance();
+      this.applyBackgroundTheme();
+      this.emitSnapshot(true);
+    }
+
+    return merged;
+  }
+
   public setHubEquippedSkins(equippedSkins: string[]): void {
     // Подсвечиваем шар золотой аурой при наличии редких скинов хаба
     this.hubHasGoldAura = equippedSkins.includes('skin_golden_prankster');
-    if (equippedSkins.includes('skin_night_electric') && !this.safeGetPref(PREF_KEYS.BALL_SKIN)) {
+    if (equippedSkins.includes('skin_night_electric') && !this.hasExplicitBallSkin) {
       this.ballSkinId = 'neon';
       this.applyBallAppearance();
     }
   }
 
-  public setSoundEnabled(enabled: boolean): void {
+  public setSoundEnabled(enabled: boolean, persist = false): void {
     this.sound.setEnabled(enabled);
+    if (persist) {
+      this.persistState(false);
+    }
     this.emitSnapshot(true);
   }
 
   public toggleSound(): boolean {
     const next = this.sound.toggle();
+    this.persistState(false);
     this.emitSnapshot(true);
     return next;
   }
 
   public selectBallSkin(skinId: string): void {
     this.ballSkinId = findBallSkin(skinId).id;
+    this.hasExplicitBallSkin = true;
     this.previewSkinId = null;
-    this.safeSetPref(PREF_KEYS.BALL_SKIN, this.ballSkinId);
     this.applyBallAppearance();
+    this.persistState(false);
     this.emitSnapshot(true);
   }
 
   public selectBallColor(colorPref: string): void {
     this.ballColorPref = colorPref || 'auto';
-    this.safeSetPref(PREF_KEYS.BALL_COLOR, this.ballColorPref);
     this.applyBallAppearance();
+    this.persistState(false);
     this.emitSnapshot(true);
   }
 
   public selectBgTheme(bgId: string): void {
     this.bgThemeId = bgId === 'auto' ? 'auto' : findBgTheme(bgId).id;
+    if (this.bgThemeId !== 'auto' && !this.unlockedThemes.includes(this.bgThemeId)) {
+      this.unlockedThemes.push(this.bgThemeId);
+    }
     this.previewBgId = null;
-    this.safeSetPref(PREF_KEYS.BG_THEME, this.bgThemeId);
     this.applyBackgroundTheme();
+    this.persistState(false);
     this.emitSnapshot(true);
+  }
+
+  public selectLevel(levelNum: number): void {
+    const target = Math.max(1, Math.min(this.maxUnlockedLevel, Math.floor(levelNum)));
+    this.sound.unlock();
+    if (this.phase === 'playing') {
+      this.callbacks.onMatchFinish({
+        score: 0,
+        result: 'abort',
+        durationSec: Math.max(1, Math.round(this.activeDurationSec)),
+      });
+    }
+    this.level = target;
+    this.savedCurrentLevel = target;
+    this.score = 0;
+    this.levelScore = 0;
+    this.persistState(true);
+    this.buildLevel(this.level, false);
+    this.callbacks.onMatchStart();
   }
 
   public restartLevel(): void {
@@ -688,14 +778,22 @@ export class HelixEngine {
       });
     }
     this.score = 0;
+    this.levelScore = 0;
     this.buildLevel(this.level, false);
     this.callbacks.onMatchStart();
   }
 
   public goNextLevel(): void {
     this.sound.unlock();
-    this.level += 1;
-    this.safeSetPref(PREF_KEYS.LEVEL, String(this.level));
+    const nextLevel = this.phase === 'victory' ? this.level + 1 : Math.min(this.maxUnlockedLevel, this.level + 1);
+    if (this.phase !== 'victory' && nextLevel === this.level) {
+      return;
+    }
+    this.level = nextLevel;
+    this.maxUnlockedLevel = Math.max(this.maxUnlockedLevel, this.level);
+    this.savedCurrentLevel = this.level;
+    this.levelScore = 0;
+    this.persistState(true);
     this.buildLevel(this.level, false);
     this.callbacks.onMatchStart();
   }
@@ -935,6 +1033,7 @@ export class HelixEngine {
     this.isNewRecord = false;
     this.smashBonusCount = 0;
     this.bonusSpheresCollected = 0;
+    this.levelScore = 0;
     this.activeDurationSec = 0;
 
     this.ballY = 2.1;
@@ -1220,6 +1319,7 @@ export class HelixEngine {
 
   private addScore(points: number): void {
     this.score += points;
+    this.levelScore += points;
     this.scoreBumpKey += 1;
     if (this.score > this.bestScore) {
       this.bestScore = this.score;
@@ -1398,11 +1498,20 @@ export class HelixEngine {
       }
     }
 
-    const prevY = this.ballY;
-    this.ballVy = Math.max(MAX_FALL_SPEED, this.ballVy + GRAVITY * dt);
-    this.ballY += this.ballVy * dt;
+    // Защита от туннелирования сквозь платформы и финиш на слабых устройствах / при падении FPS
+    const substeps = dt > 0.018 ? Math.min(4, Math.ceil(dt / 0.016)) : 1;
+    const stepDt = dt / substeps;
+    let floorEventStopped = false;
 
-    if (this.ballVy < 0) {
+    for (let step = 0; step < substeps && !floorEventStopped; step++) {
+      const prevY = this.ballY;
+      this.ballVy = Math.max(MAX_FALL_SPEED, this.ballVy + GRAVITY * stepDt);
+      this.ballY += this.ballVy * stepDt;
+
+      if (this.ballVy >= 0) {
+        continue;
+      }
+
       const prevBottom = prevY - BALL_RADIUS;
       const currBottom = this.ballY - BALL_RADIUS;
 
@@ -1413,9 +1522,12 @@ export class HelixEngine {
         const halfH = floor.isFinish ? PLATFORM_HEIGHT * 0.675 : PLATFORM_HEIGHT * 0.5;
         const topY = floor.y + halfH;
 
-        if (currBottom <= topY && prevBottom >= topY - 0.35) {
+        const reachedFinish = floor.isFinish && currBottom <= topY;
+        const crossedNormal = !floor.isFinish && currBottom <= topY && prevBottom >= topY - 0.6;
+
+        if (reachedFinish || crossedNormal) {
           const { lx, lz, angle } = this.getBallLocalCoords(floor.spinAngle || 0);
-          const hitType = this.sampleFloorUnderBall(floor, angle);
+          const hitType = floor.isFinish ? SECTOR_TYPE.FINISH : this.sampleFloorUnderBall(floor, angle);
 
           if (hitType === SECTOR_TYPE.EMPTY) {
             this.shatterFloor(floor, false);
@@ -1437,6 +1549,7 @@ export class HelixEngine {
             this.floorsPassed = this.totalFloors;
             this.addScore(this.level * 10);
             this.triggerVictory();
+            floorEventStopped = true;
             break;
           }
 
@@ -1456,6 +1569,7 @@ export class HelixEngine {
             this.comboCount = 0;
             this.isSuperMode = false;
             this.emitSnapshot(true);
+            floorEventStopped = true;
             break;
           }
 
@@ -1467,6 +1581,7 @@ export class HelixEngine {
             this.triggerCameraShake(0.32, 0.28);
             this.sound.playGameOver();
             this.triggerGameOver();
+            floorEventStopped = true;
             break;
           }
 
@@ -1482,6 +1597,7 @@ export class HelixEngine {
             this.spawnParticles(0, topY + 0.08, BALL_ORBIT_RADIUS, ballColHex, 10, 0.85);
             this.sound.playBounce();
             this.emitSnapshot(true);
+            floorEventStopped = true;
             break;
           }
         }
@@ -1619,9 +1735,10 @@ export class HelixEngine {
   private triggerGameOver(): void {
     this.phase = 'gameover';
     const dur = Math.max(1, Math.round(this.activeDurationSec));
+    this.persistState(true);
     this.emitSnapshot(true);
     this.callbacks.onMatchFinish({
-      score: this.score,
+      score: this.levelScore,
       result: 'loss',
       durationSec: dur,
     });
@@ -1629,13 +1746,19 @@ export class HelixEngine {
 
   private triggerVictory(): void {
     this.phase = 'victory';
+    // Сразу открываем и сохраняем следующий уровень, чтобы прогресс не терялся даже без нажатия «Далее»
+    const unlockedNext = this.level + 1;
+    this.maxUnlockedLevel = Math.max(this.maxUnlockedLevel, unlockedNext);
+    this.savedCurrentLevel = Math.max(this.savedCurrentLevel, unlockedNext);
+    this.persistState(true);
+
     this.spawnParticles(0, this.ballY, BALL_ORBIT_RADIUS, 0x4ade80, 16, 1.3);
     this.spawnParticles(0, this.ballY, BALL_ORBIT_RADIUS, 0xf5b942, 16, 1.4);
     this.sound.playVictory();
     const dur = Math.max(1, Math.round(this.activeDurationSec));
     this.emitSnapshot(true);
     this.callbacks.onMatchFinish({
-      score: this.score,
+      score: this.levelScore,
       result: 'win',
       durationSec: dur,
     });
@@ -1649,6 +1772,7 @@ export class HelixEngine {
     this.callbacks.onSnapshot({
       phase: this.phase,
       level: this.level,
+      maxUnlockedLevel: this.maxUnlockedLevel,
       score: this.score,
       bestScore: this.bestScore,
       isNewRecord: this.isNewRecord,

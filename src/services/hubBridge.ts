@@ -3,6 +3,8 @@
  * и родительским игровым хабом NEXUS PLAY.
  */
 
+import type { GameCloudState } from '../game/gameState';
+
 export const HUB_PROTOCOL = 'HUB_BRIDGE_V1' as const;
 export const HUB_ORIGIN = 'https://gamehubtg-orinao-icjnvsl-e-pkwnd.karpenkoov32.workers.dev';
 export const GAME_ID = 'balljump';
@@ -30,6 +32,19 @@ export interface HubInitPayload {
   locale: string;
   soundEnabled: boolean;
   theme?: string;
+  gameState?: unknown;
+}
+
+export interface HubGameStateSavedPayload {
+  savedAt?: string | number;
+  state?: unknown;
+  version?: number;
+}
+
+export interface HubGameStateErrorPayload {
+  code?: string;
+  message?: string;
+  reason?: string;
 }
 
 export interface HubPurchaseGrantedPayload {
@@ -65,6 +80,8 @@ export interface HubBridgeHandlers {
   onPurchaseGranted?: (payload: HubPurchaseGrantedPayload) => void;
   onPurchaseFailed?: (payload: HubPurchaseFailedPayload) => void;
   onAchievementUnlocked?: (payload: HubAchievementUnlockedPayload) => void;
+  onGameStateSaved?: (payload: HubGameStateSavedPayload) => void;
+  onGameStateError?: (payload: HubGameStateErrorPayload) => void;
 }
 
 const STANDALONE_USER: HubUser = {
@@ -125,6 +142,10 @@ class HubBridgeClient {
   private handlers: HubBridgeHandlers = {};
   private heartbeatTimer: number | null = null;
   private initFallbackTimer: number | null = null;
+  private saveThrottleTimer: number | null = null;
+  private lastSaveSentAt = 0;
+  private lastSavedJson = '';
+  private pendingSaveState: GameCloudState | null = null;
   private isHeartbeatActive = false;
   private isListening = false;
 
@@ -202,6 +223,10 @@ class HubBridgeClient {
 
     return () => {
       this.stopHeartbeat();
+      if (this.saveThrottleTimer !== null) {
+        window.clearTimeout(this.saveThrottleTimer);
+        this.saveThrottleTimer = null;
+      }
       if (this.initFallbackTimer !== null) {
         window.clearTimeout(this.initFallbackTimer);
         this.initFallbackTimer = null;
@@ -230,6 +255,7 @@ class HubBridgeClient {
       locale: 'ru',
       soundEnabled: true,
       theme: 'dark',
+      gameState: null,
     });
   }
 
@@ -305,6 +331,7 @@ class HubBridgeClient {
           locale: this.locale,
           soundEnabled: this.soundEnabled,
           theme: this.theme,
+          gameState: payload.gameState ?? null,
         });
         break;
       }
@@ -361,6 +388,26 @@ class HubBridgeClient {
             alreadyUnlocked: Boolean(payload.alreadyUnlocked),
           });
         }
+        break;
+      }
+
+      case 'GAME_STATE_SAVED': {
+        const payload = (data.payload ?? {}) as Partial<HubGameStateSavedPayload>;
+        this.handlers.onGameStateSaved?.({
+          savedAt: payload.savedAt,
+          state: payload.state,
+          version: typeof payload.version === 'number' ? payload.version : undefined,
+        });
+        break;
+      }
+
+      case 'GAME_STATE_ERROR': {
+        const payload = (data.payload ?? {}) as Partial<HubGameStateErrorPayload>;
+        this.handlers.onGameStateError?.({
+          code: typeof payload.code === 'string' ? payload.code : undefined,
+          message: typeof payload.message === 'string' ? payload.message : undefined,
+          reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+        });
         break;
       }
 
@@ -424,6 +471,76 @@ class HubBridgeClient {
 
   public reportError(code: string, message: string): void {
     this.send('GAME_ERROR', { code, message });
+  }
+
+  public markSyncedStateJson(state: GameCloudState): void {
+    try {
+      this.lastSavedJson = JSON.stringify(state);
+    } catch {
+      this.lastSavedJson = '';
+    }
+  }
+
+  public saveGameState(state: GameCloudState, options?: { immediate?: boolean }): boolean {
+    const SAVE_THROTTLE_MS = 1500;
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(state);
+    } catch {
+      return false;
+    }
+
+    if (serialized === this.lastSavedJson && this.pendingSaveState === null) {
+      return false;
+    }
+
+    this.pendingSaveState = state;
+
+    const dispatch = (): boolean => {
+      const latest = this.pendingSaveState;
+      this.pendingSaveState = null;
+      if (this.saveThrottleTimer !== null) {
+        window.clearTimeout(this.saveThrottleTimer);
+        this.saveThrottleTimer = null;
+      }
+      if (!latest) return false;
+
+      let latestJson = '';
+      try {
+        latestJson = JSON.stringify(latest);
+      } catch {
+        return false;
+      }
+      if (latestJson === this.lastSavedJson) {
+        return false;
+      }
+
+      const sent = this.send('SAVE_GAME_STATE', { state: latest });
+      if (sent) {
+        this.lastSavedJson = latestJson;
+        this.lastSaveSentAt = Date.now();
+      }
+      return sent;
+    };
+
+    const elapsed = Date.now() - this.lastSaveSentAt;
+    if (options?.immediate || elapsed >= SAVE_THROTTLE_MS) {
+      return dispatch();
+    }
+
+    if (this.saveThrottleTimer === null) {
+      const delay = Math.max(250, SAVE_THROTTLE_MS - elapsed);
+      this.saveThrottleTimer = window.setTimeout(() => {
+        this.saveThrottleTimer = null;
+        dispatch();
+      }, delay);
+    }
+    return false;
+  }
+
+  public flushPendingGameState(): void {
+    if (!this.pendingSaveState) return;
+    this.saveGameState(this.pendingSaveState, { immediate: true });
   }
 }
 

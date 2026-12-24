@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 
 export const PREF_KEYS = {
+  CLOUD_STATE: 'balljump_game_state_v1',
   BEST_LOCAL: 'balljump_local_best_v1',
   LEVEL: 'balljump_level_v1',
+  MAX_UNLOCKED_LEVEL: 'balljump_max_unlocked_level_v1',
   BALL_SKIN: 'balljump_skin_id_v1',
   BALL_COLOR: 'balljump_ball_color_v1',
   BG_THEME: 'balljump_bg_id_v1',
@@ -146,6 +148,7 @@ export function detectSoftwareWebGL(): boolean {
 export interface GameSnapshot {
   phase: GamePhase;
   level: number;
+  maxUnlockedLevel: number;
   score: number;
   bestScore: number;
   isNewRecord: boolean;
