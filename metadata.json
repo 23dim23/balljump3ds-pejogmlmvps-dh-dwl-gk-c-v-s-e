@@ -1,0 +1,6 @@
+{
+  "name": "BallJump 3D",
+  "description": "Динамичная 3D-аркада с вращением башни, коллекцией шаров и объёмными 3D-мирами для игрового хаба NEXUS PLAY.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
